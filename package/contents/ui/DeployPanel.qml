@@ -74,7 +74,7 @@ Item {
                         project: panel.store.byPath[modelData]
                         expanded: panel.expandedPath === modelData
                         onToggled: panel.expandedPath = expanded ? "" : modelData
-                        onCommand: name => panel.store.send(name, modelData)
+                        onCommand: (name, options) => panel.store.send(name, modelData, options)
                     }
                 }
             }

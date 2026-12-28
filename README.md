@@ -20,9 +20,30 @@ The widget compares the files in the folder with the files at the last successfu
 - A project with a failed deploy counts as changed until a deploy succeeds.
 - The widget can't detect changes in a folder that is not a Git repository. You can still deploy it from its row.
 
+## Projects with several targets
+
+If `scripts/deploy.sh` deploys to more than one place, add `scripts/deploy.json` to say which files belong to each target:
+
+```json
+{
+  "targets": {
+    "server": ["server"],
+    "ios": ["ios"],
+    "linux": ["src", "Cargo.toml", "Cargo.lock"]
+  },
+  "ignore": ["README.md", "docs"]
+}
+```
+
+- The widget tracks each target separately and runs `scripts/deploy.sh <target>` for the changed ones, in the order of the file.
+- If a target fails, the targets after it do not run and stay pending.
+- Paths are files or folders, relative to the project folder. Wildcards do not work.
+- The row warns about files that are not in a target or in `ignore`.
+- Expand the row to deploy one target, or to deploy all of them without a change.
+
 ## How deploys run
 
-- `scripts/deploy.sh` runs with no arguments and no terminal, so it can't ask for input.
+- `scripts/deploy.sh` runs with no terminal, and with no arguments unless the project has targets, so it can't ask for input.
 - Deploys run one at a time. Each one is a systemd user unit, so it continues if Plasma restarts.
 - A notification tells you when each deploy finishes or fails.
 
