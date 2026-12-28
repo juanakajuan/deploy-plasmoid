@@ -94,6 +94,58 @@ class DeployerTest(unittest.TestCase):
         self.assertEqual(self.state("add", str(self.project)), "no-script")
         self.assertIn("has no scripts/deploy.sh", json.loads(self.call("deploy", str(self.project)).stdout)["error"])
 
+    def add_manifest(self):
+        manifest = {"targets": {"api": ["server"], "phone": ["ios"]}, "ignore": ["scripts", ".gitignore", "README.md"]}
+        self.write("scripts/deploy.json", json.dumps(manifest))
+        self.write("scripts/deploy.sh", 'echo "$1" >> ../result\n[ ! -e "../fail-$1" ]\n')
+        self.write("server/main", "1")
+        self.write("ios/main", "1")
+        self.state("add", str(self.project))
+
+    def targets(self):
+        project = json.loads(self.call("status").stdout)["projects"][0]
+        return project, {target["name"]: target["state"] for target in project["targets"]}
+
+    def test_only_the_changed_target_is_pending(self):
+        self.add_manifest()
+        self.assertEqual(self.call("run", str(self.project)).returncode, 0)
+        self.assertEqual((self.root / "result").read_text(), "api\nphone\n")
+        self.assertEqual(self.targets()[1], {"api": "current", "phone": "current"})
+
+        self.write("README.md", "docs")
+        self.write("ios/new", "untracked")
+        project, targets = self.targets()
+        self.assertEqual(targets, {"api": "current", "phone": "changed"})
+        self.assertEqual((project["detail"], project["warning"]), ("Changed: phone", ""))
+
+        self.write("shared/lib", "x")
+        self.assertIn("shared", self.targets()[0]["warning"])
+
+        self.call("run", str(self.project), "phone")
+        self.commit()
+        self.assertEqual((self.root / "result").read_text(), "api\nphone\nphone\n")
+        self.assertEqual(self.targets()[1], {"api": "current", "phone": "current"})
+
+    def test_failed_target_keeps_earlier_ones_and_skips_later_ones(self):
+        self.add_manifest()
+        (self.root / "fail-phone").touch()
+        self.call("run", str(self.project))
+        self.assertEqual(self.targets()[1], {"api": "current", "phone": "failed"})
+
+        self.write("server/main", "2")
+        (self.root / "fail-api").touch()
+        self.call("run", str(self.project))
+        self.assertEqual((self.root / "result").read_text(), "api\nphone\napi\n")
+        self.assertEqual(self.targets()[1], {"api": "failed", "phone": "new"})
+
+    def test_broken_manifest_never_deploys_everything(self):
+        self.add_manifest()
+        self.write("scripts/deploy.json", '{"targets": {"api": "server"}}')
+        reply = json.loads(self.call("deploy", str(self.project)).stdout)
+        self.assertIn('"api" needs a list of paths', reply["error"])
+        self.assertEqual(reply["projects"][0]["state"], "error")
+        self.assertFalse((self.root / "result").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,8 @@ Window {
         return {
             path, name, state, detail, log,
             branch: "main",
+            warning: "",
+            targets: [],
             pending: ["new", "changed", "failed"].includes(state),
             busy: ["queued", "running"].includes(state),
             logPath: log.length > 0 ? path + ".log" : ""
@@ -34,6 +36,14 @@ Window {
             projects: [
                 win.sample("media-player", "changed", "Changed. Deployed 2 d ago", []),
                 win.sample("notes", "running", "Compiling notes v0.3.1", ["Compiling serde v1.0.228", "Compiling notes v0.3.1"]),
+                Object.assign(win.sample("streamer", "changed", "Changed: ios", []), {
+                    warning: "Not listed in scripts/deploy.json: shared",
+                    targets: [
+                        win.sample("sync", "current", "Deployed 3 h ago", []),
+                        win.sample("linux", "current", "Deployed 3 h ago", []),
+                        win.sample("ios", "changed", "Changed. Deployed 2 d ago", [])
+                    ]
+                }),
                 win.sample("aim-lab", "failed", "error: could not compile `aim-lab`",
                     ["Compiling aim-lab v0.1.0", "error[E0425]: cannot find value `speed` in this scope", "error: could not compile `aim-lab`"]),
                 win.sample("launcher", "current", "Deployed 3 h ago", []),
@@ -62,7 +72,7 @@ Window {
         width: implicitWidth
         height: implicitHeight
         store: sampleStore
-        expandedPath: "/home/me/Projects/aim-lab"
+        expandedPath: "/home/me/Projects/streamer"
     }
 
     Timer {

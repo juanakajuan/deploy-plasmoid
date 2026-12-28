@@ -35,8 +35,8 @@ Item {
         return "'" + text.replace(/'/g, "'\\''") + "'"
     }
 
-    function send(command, project) {
-        const source = ["python3", shellQuote(scriptPath), command].concat(project ? ["--", shellQuote(project)] : []).join(" ")
+    function send(command, project, options = []) {
+        const source = ["python3", shellQuote(scriptPath), command].concat(options.map(shellQuote), project ? ["--", shellQuote(project)] : []).join(" ")
         if (mockStatus !== null || inFlight[source])
             return
         inFlight[source] = ++lastSent

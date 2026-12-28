@@ -19,14 +19,18 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 DEPLOY_SCRIPT = "scripts/deploy.sh"
+MANIFEST = "scripts/deploy.json"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "deploy-plasmoid"
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "deploy-plasmoid"
 PROJECTS_FILE = CONFIG_DIR / "projects.json"
 
 PENDING_STATES = {"new", "changed", "failed"}
 BUSY_STATES = {"queued", "running"}
+# A project with several targets shows the first of these states that any target is in.
+STATE_PRIORITY = ("running", "queued", "failed", "changed", "new", "no-git", "current")
 LOG_TAIL_LINES = 12
 LOG_TAIL_BYTES = 16384
 ANSI_ESCAPE = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])")
@@ -34,6 +38,30 @@ ANSI_ESCAPE = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|
 
 class Cancelled(Exception):
     pass
+
+
+class Target(NamedTuple):
+    """One thing that deploy.sh can deploy. A project without a manifest has a single unnamed target."""
+
+    project: str
+    name: str = ""
+    paths: tuple[str, ...] = ()
+
+    @property
+    def record_path(self):
+        return self._state_file("json")
+
+    @property
+    def log_path(self):
+        return self._state_file("log")
+
+    def _state_file(self, extension):
+        return STATE_DIR / ".".join(filter(None, (project_key(self.project), self.name, extension)))
+
+
+class Manifest(NamedTuple):
+    targets: list[Target]
+    ignore: tuple[str, ...] = ()
 
 
 # Storage
@@ -78,20 +106,48 @@ def project_key(project):
     return f"{slug}-{hashlib.sha1(project.encode()).hexdigest()[:8]}"
 
 
-def record_path(project):
-    return STATE_DIR / f"{project_key(project)}.json"
-
-
-def log_path(project):
-    return STATE_DIR / f"{project_key(project)}.log"
-
-
 def unit_name(project):
     return f"deploy-plasmoid-{project_key(project)}.service"
 
 
-def update_record(project, **fields):
-    write_json(record_path(project), read_json(record_path(project), {}) | fields)
+def update_record(target, **fields):
+    write_json(target.record_path, read_json(target.record_path, {}) | fields)
+
+
+def load_manifest(project):
+    """Read which paths belong to which deploy.sh argument. See the README for the format."""
+
+    def is_path_list(value):
+        return isinstance(value, list) and all(isinstance(path, str) and path for path in value)
+
+    try:
+        data = read_json(Path(project, MANIFEST), None)
+    except ValueError as error:
+        raise RuntimeError(f"{MANIFEST} is not valid JSON: {error}") from error
+    if data is None:
+        return Manifest([Target(project)])
+    targets = data.get("targets") if isinstance(data, dict) else None
+    if not isinstance(targets, dict) or not targets:
+        raise RuntimeError(f'{MANIFEST} needs a "targets" object')
+    for name, paths in targets.items():
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", name):
+            raise RuntimeError(f'{MANIFEST}: target name "{name}" can only use letters, digits, "-" and "_"')
+        if not is_path_list(paths) or not paths:
+            raise RuntimeError(f'{MANIFEST}: "{name}" needs a list of paths')
+    ignore = data.get("ignore", [])
+    if not is_path_list(ignore):
+        raise RuntimeError(f'{MANIFEST}: "ignore" must be a list of paths')
+    return Manifest([Target(project, name, tuple(paths)) for name, paths in targets.items()], tuple(ignore))
+
+
+def select_targets(project, name):
+    targets = load_manifest(project).targets
+    if name is None:
+        return targets
+    selected = [target for target in targets if target.name == name]
+    if not selected:
+        raise RuntimeError(f"{Path(project).name} has no target named {name}")
+    return selected
 
 
 # Git
@@ -123,12 +179,12 @@ def current_branch(root):
         return "detached"
 
 
-def fingerprint(root):
-    """Hash the files a deploy would see: tracked files plus untracked files that are not ignored.
+@contextlib.contextmanager
+def snapshot(root):
+    """Yield a Git environment whose index holds the files a deploy would see.
 
-    This is the tree id that committing everything would produce, so committing work that is
-    already deployed does not count as a change. A temporary index and object store keep the
-    repository itself untouched.
+    That is tracked files plus untracked files that are not ignored. A temporary index and object
+    store keep the repository itself untouched.
     """
     index, objects = (
         Path(root, git(root, "rev-parse", "--git-path", name).decode().rstrip("\n"))
@@ -150,7 +206,32 @@ def fingerprint(root):
         git(root, "add", "--update", env=env)
         if untracked:
             git(root, "update-index", "--add", "-z", "--stdin", env=env, stdin=b"\0".join(untracked) + b"\0")
-        return git(root, "write-tree", env=env).decode().strip()
+        yield env
+
+
+def excluding(paths):
+    return [f":(exclude,literal){path}" for path in paths]
+
+
+def fingerprint(target, env):
+    """Hash the target's files in a snapshot. It depends only on content, so a commit does not change it."""
+    if not target.name:
+        return git(target.project, "write-tree", env=env).decode().strip()
+    included = [f":(literal){path}" for path in target.paths]
+    files = git(target.project, "ls-files", "--stage", "-z", "--", *included, *excluding([MANIFEST]), env=env)
+    return hashlib.sha1(files).hexdigest()
+
+
+def unassigned_paths(project, manifest, env):
+    """Top-level names of files that no target lists, so a change to them would go unnoticed."""
+    assigned = {path for target in manifest.targets for path in target.paths}
+    listing = git(
+        project, "ls-files", "-z", "--", ".", *excluding([MANIFEST, *manifest.ignore, *sorted(assigned)]), env=env
+    )
+    parts = [name.decode(errors="replace").split("/") for name in listing.split(b"\0") if name]
+    # When a target lists part of a folder, naming only the folder would hide which file is missing.
+    split_folders = {path.split("/")[0] for path in (*assigned, *manifest.ignore) if "/" in path}
+    return sorted({"/".join(part) if part[0] in split_folders else part[0] for part in parts})
 
 
 # Status
@@ -166,9 +247,9 @@ def active_units(projects):
     return {unit for unit, state in zip(units, output) if state in ("active", "activating", "deactivating")}
 
 
-def log_tail(project):
+def log_tail(target):
     try:
-        with open(log_path(project), "rb") as log:
+        with open(target.log_path, "rb") as log:
             log.seek(0, os.SEEK_END)
             log.seek(max(0, log.tell() - LOG_TAIL_BYTES))
             text = log.read().decode(errors="replace")
@@ -186,53 +267,93 @@ def ago(timestamp):
     return "just now"
 
 
-def assess(project, active, log):
-    """Return (state, detail, branch) for one project."""
-    if not Path(project).is_dir():
-        return "missing", "Folder not found", ""
-    root = repo_root(project)
-    branch = current_branch(root) if root else ""
-    record = read_json(record_path(project), {})
+def assess_target(target, active, env):
+    """Return the state and detail of one target. env is None when the project is not a Git repository."""
+    record = read_json(target.record_path, {})
     phase = record.get("phase")
+    log = log_tail(target)
+    when = f"Deployed {ago(record['deployedAt'])}" if "deployedAt" in record else ""
 
-    if active:
-        if phase == "running":
-            return "running", log[-1] if log else "Deploying", branch
-        return "queued", "Waiting for another deploy", branch
-    if not Path(project, DEPLOY_SCRIPT).is_file():
-        return "no-script", f"No {DEPLOY_SCRIPT}", branch
-    if phase in ("queued", "running"):
-        return "failed", "Deploy was interrupted", branch
+    if active and phase == "running":
+        return "running", log[-1] if log else "Deploying"
+    if active and (phase == "queued" or not target.name):
+        return "queued", "Waiting for another deploy"
+    if phase in BUSY_STATES:
+        return "failed", "Deploy was interrupted"
     if phase == "failed":
-        return "failed", log[-1] if log else "Deploy failed", branch
-    if not root:
-        when = f". Deployed {ago(record['deployedAt'])}" if "deployedAt" in record else ""
-        return "no-git", f"Not a Git repository, can't detect changes{when}", branch
+        return "failed", log[-1] if log else "Deploy failed"
+    if env is None:
+        return "no-git", ". ".join(filter(None, ("Not a Git repository, can't detect changes", when)))
     if "deployed" not in record:
-        return "new", "Not deployed from here yet", branch
-    when = f"Deployed {ago(record['deployedAt'])}"
-    if fingerprint(root) != record["deployed"]:
-        return "changed", f"Changed. {when}", branch
-    return "current", when, branch
+        return "new", "Not deployed from here yet"
+    if fingerprint(target, env) != record["deployed"]:
+        return "changed", f"Changed. {when}"
+    return "current", when
 
 
-def project_status(project, active):
-    log = log_tail(project)
-    try:
-        state, detail, branch = assess(project, active, log)
-    except (RuntimeError, OSError, ValueError) as error:
-        state, detail, branch = "error", str(error).splitlines()[0], ""
+def target_status(target, active, env):
+    state, detail = assess_target(target, active, env)
+    log = log_tail(target)
     return {
-        "path": project,
-        "name": Path(project).name,
-        "branch": branch,
+        "name": target.name,
         "state": state,
         "detail": detail,
         "pending": state in PENDING_STATES,
         "busy": state in BUSY_STATES,
         "log": log,
-        "logPath": str(log_path(project)) if log else "",
+        "logPath": str(target.log_path) if log else "",
+        "deployedAt": read_json(target.record_path, {}).get("deployedAt", 0),
     }
+
+
+def summarize(targets):
+    """Combine the targets of a manifest into the fields that the project row shows."""
+    state = min((target["state"] for target in targets), key=STATE_PRIORITY.index)
+    lead = max((target for target in targets if target["state"] == state), key=lambda target: target["deployedAt"])
+    pending = [target for target in targets if target["pending"]]
+    if state in ("running", "failed"):
+        detail = f"{lead['name']}: {lead['detail']}"
+    elif pending and state != "queued":
+        verb = "Changed" if all(target["state"] == "changed" for target in pending) else "To deploy"
+        detail = f"{verb}: {', '.join(target['name'] for target in pending)}"
+    else:
+        detail = lead["detail"]
+    return {**lead, "state": state, "detail": detail, "pending": bool(pending)}
+
+
+def inspect_project(project, active):
+    """Return the status fields that depend on the project's files and records."""
+    if not Path(project).is_dir():
+        return {"state": "missing", "detail": "Folder not found"}
+    root = repo_root(project)
+    branch = current_branch(root) if root else ""
+    if not active and not Path(project, DEPLOY_SCRIPT).is_file():
+        return {"state": "no-script", "detail": f"No {DEPLOY_SCRIPT}", "branch": branch}
+
+    manifest = load_manifest(project)
+    warning = ""
+    with snapshot(root) if root else contextlib.nullcontext() as env:
+        targets = [target_status(target, active, env) for target in manifest.targets]
+        if env and manifest.targets[0].name:
+            unassigned = unassigned_paths(project, manifest, env)
+            if unassigned:
+                warning = f"Not listed in {MANIFEST}: {', '.join(unassigned)}"
+    if not manifest.targets[0].name:
+        return {**targets[0], "branch": branch}
+    fields = summarize(targets)
+    if active and not fields["busy"]:
+        # systemd has started the unit, but the unit has not marked its targets yet.
+        fields |= {"state": "queued", "detail": "Starting", "busy": True}
+    return {**fields, "branch": branch, "targets": targets, "warning": warning}
+
+
+def project_status(project, active):
+    try:
+        fields = inspect_project(project, active)
+    except (RuntimeError, OSError, ValueError) as error:
+        fields = {"state": "error", "detail": str(error).splitlines()[0], "busy": active}
+    blank = {"branch": "", "pending": False, "busy": False, "log": [], "logPath": "", "targets": [], "warning": ""}
+    return {**blank, **fields, "path": project, "name": Path(project).name}
 
 
 def status():
@@ -263,22 +384,39 @@ def remove(project):
     with editing_projects() as projects:
         if project in projects:
             projects.remove(project)
-    record_path(project).unlink(missing_ok=True)
-    log_path(project).unlink(missing_ok=True)
+    for path in STATE_DIR.glob(f"{project_key(project)}.*"):
+        path.unlink(missing_ok=True)
 
 
-def mark_deployed(project):
+def mark_deployed(project, name=None):
     root = repo_root(project)
     if not root:
         raise RuntimeError(f"{project} is not a Git repository")
-    update_record(project, phase="done", deployed=fingerprint(root), deployedAt=time.time())
+    if active_units([project]):
+        raise RuntimeError(f"{Path(project).name} is deploying")
+    with snapshot(root) as env:
+        for target in select_targets(project, name):
+            update_record(target, phase="done", deployed=fingerprint(target, env), deployedAt=time.time())
 
 
-def deploy(project):
+def pending_targets(project):
+    """The targets to deploy when the user names none. A project without a manifest always deploys."""
+    targets = load_manifest(project).targets
+    if not targets[0].name:
+        return targets
+    root = repo_root(project)
+    with snapshot(root) if root else contextlib.nullcontext() as env:
+        return [target for target in targets if assess_target(target, False, env)[0] in PENDING_STATES]
+
+
+def deploy(project, name=None, every=False):
     if active_units([project]):
         return
     if not Path(project, DEPLOY_SCRIPT).is_file():
         raise RuntimeError(f"{Path(project).name} has no {DEPLOY_SCRIPT}")
+    targets = select_targets(project, name) if name or every else pending_targets(project)
+    if not targets:
+        return
     result = subprocess.run(
         [
             "systemd-run", "--user", "--quiet", "--collect",
@@ -289,6 +427,7 @@ def deploy(project):
             "--property=KillMode=process",
             "--property=TimeoutStopSec=15",
             sys.executable, os.path.realpath(__file__), "run", project,
+            *(target.name for target in targets if target.name),
         ],
         capture_output=True,
         text=True,
@@ -308,16 +447,18 @@ def cancel(project):
         subprocess.run(["systemctl", "--user", "stop", unit_name(project)], check=True, capture_output=True)
 
 
-def notify(project, title, body, icon):
+def notify(title, body, icon):
     with contextlib.suppress(OSError):
         subprocess.run(["notify-send", "--app-name=Deploy", f"--icon={icon}", title, body], check=False)
 
 
-def run_script(project, log):
-    script = Path(project, DEPLOY_SCRIPT)
+def run_script(target, log):
+    script = Path(target.project, DEPLOY_SCRIPT)
     command = [str(script)] if os.access(script, os.X_OK) else ["bash", str(script)]
+    if target.name:
+        command.append(target.name)
     process = subprocess.Popen(
-        command, cwd=project, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True
+        command, cwd=target.project, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True
     )
     try:
         return process.wait()
@@ -331,63 +472,92 @@ def run_script(project, log):
         raise
 
 
-def run(project):
-    """Entry point of the systemd unit. Deploys run one at a time."""
+def run_target(target):
+    """Deploy one target and record the result. Return the exit code."""
+    update_record(target, phase="running")
+    with open(target.log_path, "wb") as log:
+        try:
+            # Hash before the script runs, so an edit made during the deploy still counts as a change.
+            root = repo_root(target.project)
+            deployed = None
+            if root:
+                with snapshot(root) as env:
+                    deployed = fingerprint(target, env)
+            code = run_script(target, log)
+        except (OSError, RuntimeError) as error:
+            log.write(f"{error}\n".encode())
+            code = 1
+    if code == 0:
+        update_record(target, phase="done", deployed=deployed, deployedAt=time.time())
+    else:
+        update_record(target, phase="failed")
+    return code
+
+
+def run(project, names):
+    """Entry point of the systemd unit. Projects deploy one at a time, and targets in manifest order."""
 
     def on_terminate(*_):
         raise Cancelled
 
     signal.signal(signal.SIGTERM, on_terminate)
-    name = Path(project).name
+    targets = [target for target in load_manifest(project).targets if not names or target.name in names]
+    waiting = list(targets)
+    title = Path(project).name
     try:
-        update_record(project, phase="queued")
-        with open(log_path(project), "wb") as log, locked(STATE_DIR / "queue.lock"):
-            # Hash before the script runs, so an edit made during the deploy still counts as a change.
-            root = repo_root(project)
-            deployed = fingerprint(root) if root else None
-            update_record(project, phase="running")
-            try:
-                code = run_script(project, log)
-            except OSError as error:
-                log.write(f"{error}\n".encode())
-                code = 1
+        for target in targets:
+            target.log_path.unlink(missing_ok=True)
+            update_record(target, phase="queued")
+        with locked(STATE_DIR / "queue.lock"):
+            while waiting:
+                target = waiting[0]
+                code = run_target(target)
+                waiting.pop(0)
+                if code != 0:
+                    # Later targets may depend on this one, so they stay pending, as they would in deploy.sh.
+                    for skipped in waiting:
+                        update_record(skipped, phase="cancelled")
+                    tail = log_tail(target)
+                    label = " ".join(filter(None, (title, target.name)))
+                    notify(f"{label} failed to deploy", tail[-1] if tail else f"Exit code {code}", "dialog-error")
+                    return code
     except Cancelled:
-        update_record(project, phase="cancelled")
+        for target in waiting:
+            update_record(target, phase="cancelled")
         return 0
-    except RuntimeError as error:
-        log_path(project).write_text(f"{error}\n")
-        code = 1
-
-    if code != 0:
-        update_record(project, phase="failed")
-        tail = log_tail(project)
-        notify(project, f"{name} failed to deploy", tail[-1] if tail else f"Exit code {code}", "dialog-error")
-        return code
-    update_record(project, phase="done", deployed=deployed, deployedAt=time.time())
-    notify(project, f"{name} deployed", "", "run-build-install")
+    notify(f"{title} deployed", ", ".join(target.name for target in targets if target.name), "run-build-install")
     return 0
-
-
-PROJECT_COMMANDS = {"add": add, "remove": remove, "mark": mark_deployed, "deploy": deploy, "cancel": cancel}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("status")
-    commands.add_parser("deploy-changed")
-    for name in (*PROJECT_COMMANDS, "run"):
-        commands.add_parser(name).add_argument("project")
+    commands.add_parser("status").set_defaults(action=lambda args: None)
+    commands.add_parser("deploy-changed").set_defaults(action=lambda args: deploy_changed())
+
+    def project_command(name, action):
+        command = commands.add_parser(name)
+        command.add_argument("project")
+        command.set_defaults(action=action)
+        return command
+
+    project_command("add", lambda args: add(args.project))
+    project_command("remove", lambda args: remove(args.project))
+    project_command("cancel", lambda args: cancel(args.project))
+    mark = project_command("mark", lambda args: mark_deployed(args.project, args.target))
+    mark.add_argument("--target")
+    deploy_command = project_command("deploy", lambda args: deploy(args.project, args.target, args.all))
+    choice = deploy_command.add_mutually_exclusive_group()
+    choice.add_argument("--target")
+    choice.add_argument("--all", action="store_true", help="deploy unchanged targets too")
+    project_command("run", None).add_argument("targets", nargs="*")
     args = parser.parse_args()
 
     if args.command == "run":
-        return run(args.project)
+        return run(args.project, args.targets)
     error = ""
     try:
-        if args.command == "deploy-changed":
-            deploy_changed()
-        elif args.command != "status":
-            PROJECT_COMMANDS[args.command](args.project)
+        args.action(args)
     except (RuntimeError, OSError, subprocess.CalledProcessError) as failure:
         error = str(failure)
     print(json.dumps({**status(), "error": error}))
