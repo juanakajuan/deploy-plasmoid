@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
@@ -32,6 +33,7 @@ BUSY_STATES = {"queued", "running"}
 # A project with several targets shows the first of these states that any target is in.
 STATE_PRIORITY = ("running", "queued", "failed", "changed", "new", "no-git", "current")
 LOG_TAIL_LINES = 12
+FETCH_TIMEOUT = 20
 LOG_TAIL_BYTES = 16384
 ANSI_ESCAPE = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])")
 
@@ -179,6 +181,80 @@ def current_branch(root):
         return "detached"
 
 
+def upstream_name(root):
+    """The remote branch that the current branch follows, or None if there is none to pull from."""
+    try:
+        return git(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}").decode().strip()
+    except RuntimeError:
+        return None
+
+
+def fetch_error_path(project):
+    return STATE_DIR / f"{project_key(project)}.fetch.json"
+
+
+def fetch(project):
+    """Update the remote branches without touching the files. Record the outcome for the status."""
+    if not os.path.isdir(project) or not upstream_name(project):
+        fetch_error_path(project).unlink(missing_ok=True)
+        return
+    # Nobody can answer a password prompt here, so fail instead.
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "SSH_ASKPASS_REQUIRE": "never"}
+    command = ["git", "-C", project, "-c", "maintenance.auto=false", "fetch", "--quiet", "--no-write-fetch-head"]
+    error = ""
+    with locked(STATE_DIR / f"{project_key(project)}.fetch.lock"):
+        try:
+            result = subprocess.run(
+                command, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=FETCH_TIMEOUT
+            )
+            if result.returncode != 0:
+                error = (result.stderr.decode(errors="replace").strip() or "git fetch failed").splitlines()[-1]
+        except subprocess.TimeoutExpired:
+            error = "the remote did not answer"
+        write_json(fetch_error_path(project), {"error": error})
+
+
+def fetch_all():
+    projects = load_projects()
+    if projects:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(fetch, projects))
+
+
+def commits_to_pull(root):
+    if not upstream_name(root):
+        return 0
+    return int(git(root, "rev-list", "--count", "HEAD..@{upstream}"))
+
+
+def pull(project):
+    """Fast-forward to the remote branch. Local edits stay, and Git refuses if they would be overwritten."""
+    fetch(project)
+    if not commits_to_pull(project):
+        return
+    # Cancelling in the middle of the merge would leave the repository locked.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        git(project, "merge", "--ff-only", "--quiet", "@{upstream}")
+    except RuntimeError as error:
+        ahead = int(git(project, "rev-list", "--count", "@{upstream}..HEAD"))
+        reason = "the branch has local commits that are not on the remote" if ahead else "local edits are in the way"
+        raise RuntimeError(f"{error}\nCan't pull {upstream_name(project)}: {reason}") from error
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+
+
+def has_deploy_script(project):
+    """True if the script exists now or arrives with the next pull."""
+    if Path(project, DEPLOY_SCRIPT).is_file():
+        return True
+    try:
+        git(project, "cat-file", "-e", f"@{{upstream}}:./{DEPLOY_SCRIPT}")
+    except RuntimeError:
+        return False
+    return True
+
+
 @contextlib.contextmanager
 def snapshot(root):
     """Yield a Git environment whose index holds the files a deploy would see.
@@ -220,6 +296,15 @@ def fingerprint(target, env):
     included = [f":(literal){path}" for path in target.paths]
     files = git(target.project, "ls-files", "--stage", "-z", "--", *included, *excluding([MANIFEST]), env=env)
     return hashlib.sha1(files).hexdigest()
+
+
+def has_incoming_changes(target):
+    """True if commits that are not pulled yet change the target's files."""
+    if not commits_to_pull(target.project):
+        return False
+    included = [f":(literal){path}" for path in target.paths] or ["."]
+    pathspecs = [*included, *excluding([MANIFEST])] if target.name else included
+    return bool(git(target.project, "diff", "--name-only", "HEAD...@{upstream}", "--", *pathspecs))
 
 
 def unassigned_paths(project, manifest, env):
@@ -277,7 +362,7 @@ def assess_target(target, active, env):
     if active and phase == "running":
         return "running", log[-1] if log else "Deploying"
     if active and (phase == "queued" or not target.name):
-        return "queued", "Waiting for another deploy"
+        return "queued", "Waiting to start"
     if phase in BUSY_STATES:
         return "failed", "Deploy was interrupted"
     if phase == "failed":
@@ -286,7 +371,7 @@ def assess_target(target, active, env):
         return "no-git", ". ".join(filter(None, ("Not a Git repository, can't detect changes", when)))
     if "deployed" not in record:
         return "new", "Not deployed from here yet"
-    if fingerprint(target, env) != record["deployed"]:
+    if fingerprint(target, env) != record["deployed"] or has_incoming_changes(target):
         return "changed", f"Changed. {when}"
     return "current", when
 
@@ -327,23 +412,30 @@ def inspect_project(project, active):
         return {"state": "missing", "detail": "Folder not found"}
     root = repo_root(project)
     branch = current_branch(root) if root else ""
-    if not active and not Path(project, DEPLOY_SCRIPT).is_file():
+    behind = commits_to_pull(root) if root else 0
+    if behind:
+        branch += f", {behind} to pull"
+    if not active and not has_deploy_script(project):
         return {"state": "no-script", "detail": f"No {DEPLOY_SCRIPT}", "branch": branch}
 
     manifest = load_manifest(project)
-    warning = ""
+    warnings = []
+    fetch_error = read_json(fetch_error_path(project), {}).get("error")
+    if fetch_error:
+        warnings.append(f"Can't check the remote for new commits: {fetch_error}")
     with snapshot(root) if root else contextlib.nullcontext() as env:
         targets = [target_status(target, active, env) for target in manifest.targets]
         if env and manifest.targets[0].name:
             unassigned = unassigned_paths(project, manifest, env)
             if unassigned:
-                warning = f"Not listed in {MANIFEST}: {', '.join(unassigned)}"
+                warnings.append(f"Not listed in {MANIFEST}: {', '.join(unassigned)}")
+    warning = "\n".join(warnings)
     if not manifest.targets[0].name:
-        return {**targets[0], "branch": branch}
+        return {**targets[0], "branch": branch, "warning": warning}
     fields = summarize(targets)
     if active and not fields["busy"]:
-        # systemd has started the unit, but the unit has not marked its targets yet.
-        fields |= {"state": "queued", "detail": "Starting", "busy": True}
+        # The unit is waiting for its turn or pulling. It picks its targets after that.
+        fields |= {"state": "queued", "detail": "Waiting to start", "busy": True}
     return {**fields, "branch": branch, "targets": targets, "warning": warning}
 
 
@@ -377,6 +469,7 @@ def add(project):
     with editing_projects() as projects:
         if project not in projects:
             projects.append(project)
+    fetch(project)
 
 
 def remove(project):
@@ -400,7 +493,7 @@ def mark_deployed(project, name=None):
 
 
 def pending_targets(project):
-    """The targets to deploy when the user names none. A project without a manifest always deploys."""
+    """The targets to deploy when none are named. A project without a manifest always deploys."""
     targets = load_manifest(project).targets
     if not targets[0].name:
         return targets
@@ -412,11 +505,10 @@ def pending_targets(project):
 def deploy(project, name=None, every=False):
     if active_units([project]):
         return
-    if not Path(project, DEPLOY_SCRIPT).is_file():
+    if not has_deploy_script(project):
         raise RuntimeError(f"{Path(project).name} has no {DEPLOY_SCRIPT}")
-    targets = select_targets(project, name) if name or every else pending_targets(project)
-    if not targets:
-        return
+    select_targets(project, name)
+    choice = ["--all"] if every else ["--target", name] if name else []
     result = subprocess.run(
         [
             "systemd-run", "--user", "--quiet", "--collect",
@@ -426,8 +518,7 @@ def deploy(project, name=None, every=False):
             # An app that deploy.sh starts in the background must outlive the deploy.
             "--property=KillMode=process",
             "--property=TimeoutStopSec=15",
-            sys.executable, os.path.realpath(__file__), "run", project,
-            *(target.name for target in targets if target.name),
+            sys.executable, os.path.realpath(__file__), "run", *choice, "--", project,
         ],
         capture_output=True,
         text=True,
@@ -437,6 +528,7 @@ def deploy(project, name=None, every=False):
 
 
 def deploy_changed():
+    fetch_all()
     for project in status()["projects"]:
         if project["pending"]:
             deploy(project["path"])
@@ -494,21 +586,41 @@ def run_target(target):
     return code
 
 
-def run(project, names):
+def report_failure(target, code):
+    tail = log_tail(target)
+    label = " ".join(filter(None, (Path(target.project).name, target.name)))
+    notify(f"{label} failed to deploy", tail[-1] if tail else f"Exit code {code}", "dialog-error")
+
+
+def run(project, name=None, every=False):
     """Entry point of the systemd unit. Projects deploy one at a time, and targets in manifest order."""
 
     def on_terminate(*_):
         raise Cancelled
 
     signal.signal(signal.SIGTERM, on_terminate)
-    targets = [target for target in load_manifest(project).targets if not names or target.name in names]
-    waiting = list(targets)
-    title = Path(project).name
+    waiting = []
     try:
-        for target in targets:
-            target.log_path.unlink(missing_ok=True)
-            update_record(target, phase="queued")
         with locked(STATE_DIR / "queue.lock"):
+            pull_error = ""
+            try:
+                pull(project)
+            except RuntimeError as error:
+                pull_error = str(error)
+            # Choose after the pull, because it can change more targets or the manifest itself.
+            targets = select_targets(project, name) if name or every else pending_targets(project)
+            if pull_error:
+                # Deploying the old files would look like a successful deploy of the new ones.
+                target = (targets or load_manifest(project).targets)[0]
+                target.log_path.write_text(f"{pull_error}\n")
+                update_record(target, phase="failed")
+                report_failure(target, 1)
+                return 1
+
+            waiting = list(targets)
+            for target in targets:
+                target.log_path.unlink(missing_ok=True)
+                update_record(target, phase="queued")
             while waiting:
                 target = waiting[0]
                 code = run_target(target)
@@ -517,15 +629,15 @@ def run(project, names):
                     # Later targets may depend on this one, so they stay pending, as they would in deploy.sh.
                     for skipped in waiting:
                         update_record(skipped, phase="cancelled")
-                    tail = log_tail(target)
-                    label = " ".join(filter(None, (title, target.name)))
-                    notify(f"{label} failed to deploy", tail[-1] if tail else f"Exit code {code}", "dialog-error")
+                    report_failure(target, code)
                     return code
     except Cancelled:
         for target in waiting:
             update_record(target, phase="cancelled")
         return 0
-    notify(f"{title} deployed", ", ".join(target.name for target in targets if target.name), "run-build-install")
+    if targets:
+        names = ", ".join(target.name for target in targets if target.name)
+        notify(f"{Path(project).name} deployed", names, "run-build-install")
     return 0
 
 
@@ -533,6 +645,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status").set_defaults(action=lambda args: None)
+    commands.add_parser("fetch").set_defaults(action=lambda args: fetch_all())
     commands.add_parser("deploy-changed").set_defaults(action=lambda args: deploy_changed())
 
     def project_command(name, action):
@@ -546,15 +659,17 @@ def main():
     project_command("cancel", lambda args: cancel(args.project))
     mark = project_command("mark", lambda args: mark_deployed(args.project, args.target))
     mark.add_argument("--target")
-    deploy_command = project_command("deploy", lambda args: deploy(args.project, args.target, args.all))
-    choice = deploy_command.add_mutually_exclusive_group()
-    choice.add_argument("--target")
-    choice.add_argument("--all", action="store_true", help="deploy unchanged targets too")
-    project_command("run", None).add_argument("targets", nargs="*")
+    for command in (
+        project_command("deploy", lambda args: deploy(args.project, args.target, args.all)),
+        project_command("run", None),
+    ):
+        choice = command.add_mutually_exclusive_group()
+        choice.add_argument("--target")
+        choice.add_argument("--all", action="store_true", help="deploy unchanged targets too")
     args = parser.parse_args()
 
     if args.command == "run":
-        return run(args.project, args.targets)
+        return run(args.project, args.target, args.all)
     error = ""
     try:
         args.action(args)

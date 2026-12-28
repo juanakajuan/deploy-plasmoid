@@ -20,6 +20,12 @@ The widget compares the files in the folder with the files at the last successfu
 - A project with a failed deploy counts as changed until a deploy succeeds.
 - The widget can't detect changes in a folder that is not a Git repository. You can still deploy it from its row.
 
+## Pulling new commits
+
+The widget runs `git fetch` for each project every 5 minutes and when you open the popup. If a merged pull request changed a project, the project counts as changed and its row shows how many commits there are to pull.
+
+Before each deploy, the widget pulls the branch that is checked out. It never switches branches, and it only fast-forwards. If local commits or edits prevent that, the deploy fails and nothing is deployed. If the remote can't be reached, the row shows a warning and the widget deploys the files you have.
+
 ## Projects with several targets
 
 If `scripts/deploy.sh` deploys to more than one place, add `scripts/deploy.json` to say which files belong to each target:

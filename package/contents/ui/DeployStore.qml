@@ -43,8 +43,9 @@ Item {
         executable.connectSource(source)
     }
 
+    // A fetch waits on the network, so it must not hold up a refresh.
     function refresh() {
-        if (Object.keys(inFlight).length === 0)
+        if (Object.keys(inFlight).every(source => source.endsWith(" fetch")))
             send("status")
     }
 
@@ -61,7 +62,12 @@ Item {
         loaded = true
     }
 
-    onWatchingChanged: if (watching) refresh()
+    onWatchingChanged: {
+        if (watching) {
+            refresh()
+            send("fetch")
+        }
+    }
     onMockStatusChanged: if (mockStatus !== null) apply(mockStatus)
     Component.onCompleted: if (mockStatus !== null) apply(mockStatus)
 
@@ -73,8 +79,10 @@ Item {
             disconnectSource(source)
             const sequence = store.inFlight[source]
             delete store.inFlight[source]
-            if (sequence < store.lastApplied)
+            if (sequence < store.lastApplied) {
+                store.refresh()
                 return
+            }
             store.lastApplied = sequence
 
             let status
@@ -85,7 +93,7 @@ Item {
                 return
             }
             // A background refresh must not clear the error of the command before it.
-            if (status.error || !source.endsWith(" status"))
+            if (status.error || !/ (status|fetch)$/.test(source))
                 store.error = status.error
             store.apply(status)
         }
@@ -97,5 +105,14 @@ Item {
         running: store.mockStatus === null
         triggeredOnStart: true
         onTriggered: store.refresh()
+    }
+
+    // Notices merged pull requests while the popup is closed.
+    Timer {
+        interval: 5 * 60 * 1000
+        repeat: true
+        running: store.mockStatus === null
+        triggeredOnStart: true
+        onTriggered: store.send("fetch")
     }
 }

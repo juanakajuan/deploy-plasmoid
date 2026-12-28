@@ -44,7 +44,7 @@ class DeployerTest(unittest.TestCase):
 
     def commit(self):
         self.git("add", "-A")
-        self.git("commit", "-qm", "change")
+        self.git("commit", "--allow-empty", "-qm", "change")
 
     def call(self, *args):
         return subprocess.run([sys.executable, SCRIPT, *args], env=self.env, capture_output=True, text=True)
@@ -121,7 +121,7 @@ class DeployerTest(unittest.TestCase):
         self.write("shared/lib", "x")
         self.assertIn("shared", self.targets()[0]["warning"])
 
-        self.call("run", str(self.project), "phone")
+        self.call("run", "--target", "phone", str(self.project))
         self.commit()
         self.assertEqual((self.root / "result").read_text(), "api\nphone\nphone\n")
         self.assertEqual(self.targets()[1], {"api": "current", "phone": "current"})
@@ -145,6 +145,79 @@ class DeployerTest(unittest.TestCase):
         self.assertIn('"api" needs a list of paths', reply["error"])
         self.assertEqual(reply["projects"][0]["state"], "error")
         self.assertFalse((self.root / "result").exists())
+
+    def add_remote(self):
+        """Give the project a remote, and return a second clone that stands in for a merged pull request."""
+        remote, other = self.root / "remote.git", self.root / "other"
+        self.commit()
+        self.git("init", "-q", "--bare", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        self.git("push", "-qu", "origin", "HEAD")
+        self.git("clone", "-q", str(remote), str(other))
+        return other
+
+    def merge_pull_request(self, other, name, text):
+        (other / name).parent.mkdir(parents=True, exist_ok=True)
+        (other / name).write_text(text)
+        project, self.project = self.project, other
+        self.commit()
+        self.git("push", "-q")
+        self.project = project
+
+    def test_pulls_merged_commits_and_deploys_only_what_they_change(self):
+        self.add_manifest()
+        other = self.add_remote()
+        self.call("run", str(self.project))
+        self.merge_pull_request(other, "ios/main", "2")
+        self.assertEqual(self.targets()[1], {"api": "current", "phone": "current"})
+
+        self.call("fetch")
+        project, targets = self.targets()
+        self.assertEqual(targets, {"api": "current", "phone": "changed"})
+        self.assertIn("1 to pull", project["branch"])
+        self.assertEqual((self.project / "ios/main").read_text(), "1")
+
+        self.write("README.md", "unrelated local edit")
+        self.assertEqual(self.call("run", str(self.project)).returncode, 0)
+        self.assertEqual((self.project / "ios/main").read_text(), "2")
+        self.assertEqual((self.project / "README.md").read_text(), "unrelated local edit")
+        self.assertEqual((self.root / "result").read_text(), "api\nphone\nphone\n")
+        self.assertEqual(self.targets()[1], {"api": "current", "phone": "current"})
+
+    def test_blocked_pull_deploys_nothing_and_keeps_local_work(self):
+        other = self.add_remote()
+        self.state("add", str(self.project))
+        self.merge_pull_request(other, "app", "remote")
+        self.write("app", "local")
+        self.assertEqual(self.call("run", str(self.project)).returncode, 1)
+        project = json.loads(self.call("status").stdout)["projects"][0]
+        self.assertEqual(project["state"], "failed")
+        self.assertIn("local edits are in the way", project["detail"])
+
+        self.commit()
+        self.call("run", str(self.project))
+        self.assertIn("local commits", json.loads(self.call("status").stdout)["projects"][0]["detail"])
+        self.assertEqual((self.project / "app").read_text(), "local")
+        self.assertFalse((self.root / "result").exists())
+
+    def test_unreachable_remote_warns_and_deploys_local_files(self):
+        self.add_remote()
+        (self.root / "remote.git").rename(self.root / "gone")
+        self.state("add", str(self.project))
+        self.assertEqual(self.call("run", str(self.project)).returncode, 0)
+        project = json.loads(self.call("status").stdout)["projects"][0]
+        self.assertEqual(project["state"], "current")
+        self.assertIn("Can't check the remote", project["warning"])
+
+    def test_script_that_arrives_with_the_pull_is_deployable(self):
+        (self.project / "scripts/deploy.sh").unlink()
+        other = self.add_remote()
+        self.assertEqual(self.state("add", str(self.project)), "no-script")
+        self.merge_pull_request(other, "scripts/deploy.sh", "echo deployed > ../result\n")
+        self.call("fetch")
+        self.assertEqual(self.state(), "new")
+        self.assertEqual(self.call("run", str(self.project)).returncode, 0)
+        self.assertEqual((self.root / "result").read_text(), "deployed\n")
 
 
 if __name__ == "__main__":
