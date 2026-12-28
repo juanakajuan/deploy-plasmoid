@@ -1,0 +1,14 @@
+{
+    "KPlugin": {
+        "Authors": [{ "Name": "Juan" }],
+        "Category": "Development Tools",
+        "Description": "Run scripts/deploy.sh for every project that changed since its last deploy",
+        "Icon": "run-build-install",
+        "Id": "com.juanix.deploy",
+        "License": "GPL-2.0-or-later",
+        "Name": "Deploy",
+        "Version": "0.1"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}
