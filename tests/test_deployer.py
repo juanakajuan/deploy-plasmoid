@@ -1,0 +1,99 @@
+"""Runs deployer.py as the widget does, against throwaway repositories. notify-send is stubbed."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).parent.parent / "package/contents/scripts/deployer.py"
+
+
+class DeployerTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(os.path.realpath(scratch.name))
+        stub = self.root / "bin/notify-send"
+        stub.parent.mkdir()
+        stub.write_text("#!/bin/sh\n")
+        stub.chmod(0o755)
+        self.env = {
+            **os.environ,
+            "PATH": f"{stub.parent}:{os.environ['PATH']}",
+            "XDG_CONFIG_HOME": str(self.root / "config"),
+            "XDG_STATE_HOME": str(self.root / "state"),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        self.project = self.root / "it's an app"
+        self.write("scripts/deploy.sh", "echo deployed > ../result\n")
+        self.write(".gitignore", "build/\n")
+        self.git("init", "-q")
+        self.commit()
+
+    def write(self, name, text):
+        path = self.project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def git(self, *args):
+        identity = ("-c", "user.name=t", "-c", "user.email=t@example.com")
+        return subprocess.check_output(["git", *identity, "-C", self.project, *args], env=self.env)
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-qm", "change")
+
+    def call(self, *args):
+        return subprocess.run([sys.executable, SCRIPT, *args], env=self.env, capture_output=True, text=True)
+
+    def state(self, *args):
+        reply = json.loads(self.call(*(args or ("status",))).stdout)
+        self.assertEqual(reply["error"], "")
+        return reply["projects"][0]["state"]
+
+    def test_only_content_changes_need_a_deploy(self):
+        self.assertEqual(self.state("add", str(self.project)), "new")
+        self.assertEqual(self.call("run", str(self.project)).returncode, 0)
+        self.assertEqual((self.root / "result").read_text(), "deployed\n")
+        self.assertEqual(self.state(), "current")
+
+        self.write("build/output", "ignored")
+        self.assertEqual(self.state(), "current")
+
+        self.write("new.txt", "untracked")
+        before = self.git("status", "--porcelain")
+        self.assertEqual(self.state(), "changed")
+        self.assertEqual(self.git("status", "--porcelain"), before)
+
+        self.call("run", str(self.project))
+        self.commit()
+        self.assertEqual(self.state(), "current", "committing deployed files is not a change")
+
+        self.write("new.txt", "edited")
+        self.assertEqual(self.state(), "changed")
+        self.assertEqual(self.state("mark", str(self.project)), "current")
+
+    def test_nested_repository_is_ignored(self):
+        self.state("add", str(self.project))
+        self.call("run", str(self.project))
+        self.git("init", "-q", "worktrees/agent")
+        self.assertEqual(self.state(), "current")
+
+    def test_failed_deploy_stays_pending(self):
+        self.state("add", str(self.project))
+        self.write("scripts/deploy.sh", "echo broken >&2; exit 3\n")
+        self.assertEqual(self.call("run", str(self.project)).returncode, 3)
+        project = json.loads(self.call("status").stdout)["projects"][0]
+        self.assertEqual((project["state"], project["detail"], project["pending"]), ("failed", "broken", True))
+
+    def test_missing_script_warns_and_does_not_deploy(self):
+        (self.project / "scripts/deploy.sh").unlink()
+        self.assertEqual(self.state("add", str(self.project)), "no-script")
+        self.assertIn("has no scripts/deploy.sh", json.loads(self.call("deploy", str(self.project)).stdout)["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()
